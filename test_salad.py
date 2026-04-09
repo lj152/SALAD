@@ -98,7 +98,11 @@ def test_all():
         teacher_std=teacher_std, q_st_start=q_st_start, q_st_end=q_st_end, q_ae_start=q_ae_start, q_ae_end=q_ae_end, desc='Final score normalization')
     feature_vectors_mean, feature_vectors_covinv, feature_vectors_mean_seg, feature_vectors_covinv_seg, feature_vectors_mean_seg_area, feature_vectors_covinv_seg_area = extract_features_mahalanobis(train_loader, train_set, student, teacher_mean, teacher_std)
     q_start_mah, q_end_mah = map_normalization_mahalanobis(validation_loader, student, teacher_mean, teacher_std, feature_vectors_covinv, feature_vectors_mean, feature_vectors_covinv_seg, feature_vectors_mean_seg, feature_vectors_covinv_seg_area, feature_vectors_mean_seg_area)
-    auc, auc_img, auc_mlp, auc_comp = test(
+    (auc, auc_img, auc_mlp, auc_comp,
+     auc_log, auc_str,
+     auc_log_mah, auc_str_mah,
+     auc_log_no_mah, auc_str_no_mah,
+     auc_log_comp, auc_str_comp) = test(
         test_set=test_set, teacher=teacher, student=student, comp_ae=comp_ae, comp_unet=comp_unet,
         autoencoder=autoencoder, teacher_mean=teacher_mean,
         teacher_std=teacher_std, feature_vectors_covinv=feature_vectors_covinv, feature_vectors_mean=feature_vectors_mean, feature_vectors_covinv_seg=feature_vectors_covinv_seg, feature_vectors_mean_seg=feature_vectors_mean_seg, feature_vectors_covinv_seg_area=feature_vectors_covinv_seg_area, feature_vectors_mean_seg_area=feature_vectors_mean_seg_area,
@@ -110,9 +114,17 @@ def test_all():
         "AUC": [auc],
         "AUC Img": [auc_img],
         "AUC Maha": [auc_mlp],
-        "AUC Comp": [auc_comp]
+        "AUC Comp": [auc_comp],
+        "All Logical": [auc_log],
+        "All Struct": [auc_str],
+        "Maha Logical": [auc_log_mah],
+        "Maha Struct": [auc_str_mah],
+        "Img Logical": [auc_log_no_mah],
+        "Img Struct": [auc_str_no_mah],
+        "Comp Logical": [auc_log_comp],
+        "Comp Struct": [auc_str_comp],
     }
-    log(train_output_dir,results)
+    log(train_output_dir, results)
 
 
 if __name__ == '__main__':

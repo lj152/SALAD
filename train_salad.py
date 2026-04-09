@@ -18,6 +18,7 @@ from unet import UNet
 import torch.nn as nn
 import torch.nn.functional as F
 from torchvision.ops.focal_loss import sigmoid_focal_loss
+from focal_loss import FocalLoss
 from logger import log
 from dice_loss import DiceLoss
 from argparser import get_argparse

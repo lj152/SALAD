@@ -19,6 +19,36 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torchvision.ops.focal_loss import sigmoid_focal_loss
 from logger import log
+
+
+class FocalLoss(nn.Module):
+    """Multi-class focal loss (replaces torch.hub.load('adeelh/pytorch-multi-class-focal-loss'))."""
+
+    def __init__(self, alpha=None, gamma=2.0, reduction='mean', ignore_index=-100):
+        super().__init__()
+        self.alpha = alpha          # per-class weight tensor (optional)
+        self.gamma = gamma
+        self.reduction = reduction
+        self.ignore_index = ignore_index
+
+    def forward(self, inputs, targets):
+        # inputs: (N, C, ...) logits, targets: (N, ...) class indices
+        log_p = F.log_softmax(inputs, dim=1)            # (N, C, ...)
+        ce_loss = F.nll_loss(log_p, targets,
+                             weight=self.alpha.to(inputs.device) if self.alpha is not None else None,
+                             ignore_index=self.ignore_index,
+                             reduction='none')           # (N, ...)
+        p = torch.exp(-ce_loss)                         # probability of correct class
+        focal_term = (1.0 - p) ** self.gamma
+        loss = focal_term * ce_loss
+
+        if self.reduction == 'mean':
+            return loss.mean()
+        elif self.reduction == 'sum':
+            return loss.sum()
+        return loss
+
+
 from dice_loss import DiceLoss
 from argparser import get_argparse
 
@@ -165,13 +195,10 @@ def main():
     
     weights = get_weights(train_loader)
     focal_loss = sigmoid_focal_loss
-    multiclass_focal_loss = torch.hub.load(
-        'adeelh/pytorch-multi-class-focal-loss',
-        model='FocalLoss',
-        alpha=torch.tensor(weights),
+    multiclass_focal_loss = FocalLoss(
+        alpha=weights.clone().detach(),
         gamma=2,
         reduction='mean',
-        force_reload=False
     ).cuda()
     dice_loss_f = DiceLoss(weights).cuda()
     
@@ -276,7 +303,11 @@ def main():
                 teacher_std=teacher_std, q_st_start=q_st_start, q_st_end=q_st_end, q_ae_start=q_ae_start, q_ae_end=q_ae_end, desc='Final score normalization')
             feature_vectors_mean, feature_vectors_covinv, feature_vectors_mean_seg, feature_vectors_covinv_seg, feature_vectors_mean_seg_area, feature_vectors_covinv_seg_area = extract_features_mahalanobis(train_loader, train_set, student, teacher_mean, teacher_std)
             q_start_mah, q_end_mah = map_normalization_mahalanobis(validation_loader, student, teacher_mean, teacher_std, feature_vectors_covinv, feature_vectors_mean, feature_vectors_covinv_seg, feature_vectors_mean_seg, feature_vectors_covinv_seg_area, feature_vectors_mean_seg_area)
-            auc, auc_img, auc_mlp, auc_comp = test(
+            (auc, auc_img, auc_mlp, auc_comp,
+             auc_log, auc_str,
+             auc_log_mah, auc_str_mah,
+             auc_log_no_mah, auc_str_no_mah,
+             auc_log_comp, auc_str_comp) = test(
                 test_set=test_set, teacher=teacher, student=student, comp_ae=comp_ae, comp_unet=comp_unet,
                 autoencoder=autoencoder, teacher_mean=teacher_mean,
                 teacher_std=teacher_std, feature_vectors_covinv=feature_vectors_covinv, feature_vectors_mean=feature_vectors_mean, feature_vectors_covinv_seg=feature_vectors_covinv_seg, feature_vectors_mean_seg=feature_vectors_mean_seg, feature_vectors_covinv_seg_area=feature_vectors_covinv_seg_area, feature_vectors_mean_seg_area=feature_vectors_mean_seg_area,
@@ -289,9 +320,17 @@ def main():
                 "AUC": [auc],
                 "AUC Img": [auc_img],
                 "AUC Maha": [auc_mlp],
-                "AUC Comp": [auc_comp]
+                "AUC Comp": [auc_comp],
+                "All Logical": [auc_log],
+                "All Struct": [auc_str],
+                "Maha Logical": [auc_log_mah],
+                "Maha Struct": [auc_str_mah],
+                "Img Logical": [auc_log_no_mah],
+                "Img Struct": [auc_str_no_mah],
+                "Comp Logical": [auc_log_comp],
+                "Comp Struct": [auc_str_comp],
             }
-            log(train_output_dir,results)
+            log(train_output_dir, results)
             # teacher frozen
             teacher.eval()
             student.train()
@@ -327,7 +366,11 @@ def main():
         teacher_std=teacher_std, q_st_start=q_st_start, q_st_end=q_st_end, q_ae_start=q_ae_start, q_ae_end=q_ae_end, desc='Final score normalization')
     feature_vectors_mean, feature_vectors_covinv, feature_vectors_mean_seg, feature_vectors_covinv_seg, feature_vectors_mean_seg_area, feature_vectors_covinv_seg_area = extract_features_mahalanobis(train_loader, train_set, student, teacher_mean, teacher_std)
     q_start_mah, q_end_mah = map_normalization_mahalanobis(validation_loader, student, teacher_mean, teacher_std, feature_vectors_covinv, feature_vectors_mean, feature_vectors_covinv_seg, feature_vectors_mean_seg, feature_vectors_covinv_seg_area, feature_vectors_mean_seg_area)
-    auc, auc_img, auc_mlp, auc_comp = test(
+    (auc, auc_img, auc_mlp, auc_comp,
+     auc_log, auc_str,
+     auc_log_mah, auc_str_mah,
+     auc_log_no_mah, auc_str_no_mah,
+     auc_log_comp, auc_str_comp) = test(
         test_set=test_set, teacher=teacher, student=student, comp_ae=comp_ae, comp_unet=comp_unet,
         autoencoder=autoencoder, teacher_mean=teacher_mean,
         teacher_std=teacher_std, feature_vectors_covinv=feature_vectors_covinv, feature_vectors_mean=feature_vectors_mean, feature_vectors_covinv_seg=feature_vectors_covinv_seg, feature_vectors_mean_seg=feature_vectors_mean_seg, feature_vectors_covinv_seg_area=feature_vectors_covinv_seg_area, feature_vectors_mean_seg_area=feature_vectors_mean_seg_area,
@@ -339,9 +382,17 @@ def main():
         "AUC": [auc],
         "AUC Img": [auc_img],
         "AUC Maha": [auc_mlp],
-        "AUC Comp": [auc_comp]
+        "AUC Comp": [auc_comp],
+        "All Logical": [auc_log],
+        "All Struct": [auc_str],
+        "Maha Logical": [auc_log_mah],
+        "Maha Struct": [auc_str_mah],
+        "Img Logical": [auc_log_no_mah],
+        "Img Struct": [auc_str_no_mah],
+        "Comp Logical": [auc_log_comp],
+        "Comp Struct": [auc_str_comp],
     }
-    log(train_output_dir,results)
+    log(train_output_dir, results)
 
 def test(test_set, teacher, student, autoencoder, comp_ae, comp_unet, 
          teacher_mean, teacher_std,
@@ -411,7 +462,11 @@ def test(test_set, teacher, student, autoencoder, comp_ae, comp_unet,
     print(f"Img Logical: {auc_log_no_mah*100}, Struct: {auc_str_no_mah*100}")
     print(f"Comp Logical: {auc_log_comp*100}, Struct: {auc_str_comp*100}")
     print("")
-    return auc * 100, auc_img * 100 , auc_mlp * 100, auc_comp*100
+    return (auc * 100, auc_img * 100, auc_mlp * 100, auc_comp * 100,
+            auc_log * 100, auc_str * 100,
+            auc_log_mah * 100, auc_str_mah * 100,
+            auc_log_no_mah * 100, auc_str_no_mah * 100,
+            auc_log_comp * 100, auc_str_comp * 100)
 
 @torch.no_grad()
 def predict_comp_map(seg, comp_ae, comp_unet):

@@ -211,3 +211,6 @@ results/
 data/
 pretrained_models/
 outputs/
+ImageNet100.zip
+mvtec_loco_anomaly_detection.tar.xz
+/results_author

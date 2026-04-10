@@ -166,13 +166,10 @@ def main():
     
     weights = get_weights(train_loader)
     focal_loss = sigmoid_focal_loss
-    multiclass_focal_loss = torch.hub.load(
-        'adeelh/pytorch-multi-class-focal-loss',
-        model='FocalLoss',
-        alpha=torch.tensor(weights),
+    multiclass_focal_loss = FocalLoss(
+        alpha=weights.clone().detach(),
         gamma=2,
-        reduction='mean',
-        force_reload=False
+        reduction='mean'
     ).cuda()
     dice_loss_f = DiceLoss(weights).cuda()
     

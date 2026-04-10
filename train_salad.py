@@ -8,7 +8,7 @@ import itertools
 import os
 import random
 from tqdm import tqdm
-from effad_networks import get_autoencoder, get_pdn_small, get_pdn_medium
+from effad_networks import get_autoencoder, get_pdn_small, get_pdn_medium, CrossModalFusionAdapter
 from salad_dataset import ImageFolderWithoutTarget, ImageFolderWithPath, ImageFolderWithoutTargetWithSeg, ImageFolderWithPathWithSeg, InfiniteDataloader
 from sklearn.metrics import roc_auc_score
 from sklearn.covariance import LedoitWolf
@@ -138,7 +138,9 @@ def main():
     autoencoder = get_autoencoder(out_channels=out_channels)
     comp_ae = AutoEncoder({})
     comp_unet = UNet({})
-
+    # UNet encoder deepest channel count: n_channels=64, ch_mults=[1,2,2,2] → 64*2*2*2=512
+    cfa = CrossModalFusionAdapter(app_dim=out_channels, sem_dim=512, d_k=64, d_v=64,
+                                   downsample_factor=2)
 
     # teacher frozen
     teacher.eval()
@@ -146,6 +148,7 @@ def main():
     autoencoder.train()
     comp_ae.train()
     comp_unet.train()
+    cfa.train()
 
     if on_gpu:
         teacher.cuda()
@@ -154,12 +157,15 @@ def main():
         # comp_disc.cuda()
         comp_ae.cuda()
         comp_unet.cuda()
+        cfa.cuda()
 
     teacher_mean, teacher_std = teacher_normalization(teacher, train_loader)
 
-    optimizer = torch.optim.Adam([{"params": list(student.parameters()) + list(autoencoder.parameters())},
-                                  {"params": list(comp_ae.parameters()) + list(comp_unet.parameters()), "lr":1e-5}],
-                                 lr=1e-4, weight_decay=1e-5)
+    optimizer = torch.optim.Adam(
+        [{"params": list(student.parameters()) + list(autoencoder.parameters())},
+         {"params": (list(comp_ae.parameters()) + list(comp_unet.parameters())
+                     + list(cfa.parameters())), "lr": 1e-5}],
+        lr=1e-4, weight_decay=1e-5)
     scheduler = torch.optim.lr_scheduler.StepLR(
         optimizer, step_size=int(0.95 * config.train_steps), gamma=0.1)
     
@@ -199,8 +205,22 @@ def main():
         with torch.no_grad():
             teacher_output_st = teacher(image_st)
             teacher_output_st = (teacher_output_st - teacher_mean) / teacher_std
-        student_output_st = student(image_st)[:, :out_channels]
-        distance_st = (teacher_output_st - student_output_st) ** 2
+
+        # Composition branch: run first to obtain encoder features for CFA
+        seg_recon = comp_ae(anom_seg).softmax(dim=1)
+        unet_input = torch.cat([anom_seg, seg_recon], dim=1)
+        pred_mask, enc_feat = comp_unet(unet_input, return_encoder_feat=True)
+        pred_mask = pred_mask.squeeze(1)
+        # enc_feat: [2*B, 512, H/8, W/8] — take only the first B slices to
+        # match the image_st batch size (the anomaly-augmented samples)
+        sem_feat_st = enc_feat[:image_st.shape[0]]
+
+        # Student forward + CFA cross-branch fusion
+        student_output_full_st = student(image_st)
+        app_feat_st = student_output_full_st[:, :out_channels]
+        fused_feat_st = cfa(app_feat_st, sem_feat_st)
+
+        distance_st = (teacher_output_st - fused_feat_st) ** 2
         d_hard = torch.quantile(distance_st, q=0.999)
         loss_hard = torch.mean(distance_st[distance_st >= d_hard])
 
@@ -220,11 +240,6 @@ def main():
         distance_stae = (ae_output - student_output_ae)**2
         loss_ae = torch.mean(distance_ae)
         loss_stae = torch.mean(distance_stae)
-
-        seg_recon = comp_ae(anom_seg).softmax(dim=1)
-        unet_input = torch.cat([anom_seg, seg_recon], dim=1)
-
-        pred_mask = comp_unet(unet_input).squeeze(1)
 
 
         loss_comp_recon = multiclass_focal_loss(seg_recon, seg) + dice_loss_f(seg_recon, seg)
@@ -254,6 +269,8 @@ def main():
                                                  'comp_autoencoder_tmp.pth'))
             torch.save(comp_unet, os.path.join(train_output_dir,
                                                  'comp_unet_tmp.pth'))
+            torch.save(cfa, os.path.join(train_output_dir,
+                                         'cfa_tmp.pth'))
 
         if iteration % 10000 == 0 and iteration > 0:
             # run intermediate evaluation
@@ -262,22 +279,24 @@ def main():
             autoencoder.eval()
             comp_ae.eval()
             comp_unet.eval()
+            cfa.eval()
             # comp_disc.eval()
             train_set.train = False
 
 
             q_st_start, q_st_end, q_ae_start, q_ae_end = map_normalization(
                 validation_loader=validation_loader, teacher=teacher, student=student,
-                autoencoder=autoencoder, teacher_mean=teacher_mean,
+                autoencoder=autoencoder, comp_ae=comp_ae, comp_unet=comp_unet, cfa=cfa,
+                teacher_mean=teacher_mean,
                 teacher_std=teacher_std, desc='Intermediate map normalization')
             q_eff_start, q_eff_end, q_seg_start, q_seg_end = score_normalization(
-                validation_loader=validation_loader, teacher=teacher, student=student, comp_ae=comp_ae, comp_unet=comp_unet,
+                validation_loader=validation_loader, teacher=teacher, student=student, comp_ae=comp_ae, comp_unet=comp_unet, cfa=cfa,
                 autoencoder=autoencoder, teacher_mean=teacher_mean,
                 teacher_std=teacher_std, q_st_start=q_st_start, q_st_end=q_st_end, q_ae_start=q_ae_start, q_ae_end=q_ae_end, desc='Final score normalization')
-            feature_vectors_mean, feature_vectors_covinv, feature_vectors_mean_seg, feature_vectors_covinv_seg, feature_vectors_mean_seg_area, feature_vectors_covinv_seg_area = extract_features_mahalanobis(train_loader, train_set, student, teacher_mean, teacher_std)
-            q_start_mah, q_end_mah = map_normalization_mahalanobis(validation_loader, student, teacher_mean, teacher_std, feature_vectors_covinv, feature_vectors_mean, feature_vectors_covinv_seg, feature_vectors_mean_seg, feature_vectors_covinv_seg_area, feature_vectors_mean_seg_area)
+            feature_vectors_mean, feature_vectors_covinv, feature_vectors_mean_seg, feature_vectors_covinv_seg, feature_vectors_mean_seg_area, feature_vectors_covinv_seg_area = extract_features_mahalanobis(train_loader, train_set, student, teacher_mean, teacher_std, comp_ae=comp_ae, comp_unet=comp_unet, cfa=cfa)
+            q_start_mah, q_end_mah = map_normalization_mahalanobis(validation_loader, student, teacher_mean, teacher_std, feature_vectors_covinv, feature_vectors_mean, feature_vectors_covinv_seg, feature_vectors_mean_seg, feature_vectors_covinv_seg_area, feature_vectors_mean_seg_area, comp_ae=comp_ae, comp_unet=comp_unet, cfa=cfa)
             auc, auc_img, auc_mlp, auc_comp = test(
-                test_set=test_set, teacher=teacher, student=student, comp_ae=comp_ae, comp_unet=comp_unet,
+                test_set=test_set, teacher=teacher, student=student, comp_ae=comp_ae, comp_unet=comp_unet, cfa=cfa,
                 autoencoder=autoencoder, teacher_mean=teacher_mean,
                 teacher_std=teacher_std, feature_vectors_covinv=feature_vectors_covinv, feature_vectors_mean=feature_vectors_mean, feature_vectors_covinv_seg=feature_vectors_covinv_seg, feature_vectors_mean_seg=feature_vectors_mean_seg, feature_vectors_covinv_seg_area=feature_vectors_covinv_seg_area, feature_vectors_mean_seg_area=feature_vectors_mean_seg_area,
                 q_st_start=q_st_start, q_st_end=q_st_end, q_ae_start=q_ae_start, q_eff_start=q_eff_start, q_eff_end=q_eff_end, q_ae_end=q_ae_end, q_seg_start=q_seg_start, q_seg_end=q_seg_end, q_start_mah=q_start_mah, q_end_mah=q_end_mah, desc='Intermediate inference')
@@ -298,6 +317,7 @@ def main():
             autoencoder.train()
             comp_ae.train()
             comp_unet.train()
+            cfa.train()
             train_set.train = True
 
     train_set.train = False
@@ -306,6 +326,7 @@ def main():
     autoencoder.eval()
     comp_ae.eval()
     comp_unet.eval()
+    cfa.eval()
 
     torch.save(teacher, os.path.join(train_output_dir, 'teacher_final.pth'))
     torch.save(student, os.path.join(train_output_dir, 'student_final.pth'))
@@ -315,20 +336,22 @@ def main():
                                                  'comp_autoencoder_final.pth'))
     torch.save(comp_unet, os.path.join(train_output_dir,
                                             'comp_unet_final.pth'))
+    torch.save(cfa, os.path.join(train_output_dir, 'cfa_final.pth'))
 
 
     q_st_start, q_st_end, q_ae_start, q_ae_end = map_normalization(
         validation_loader=validation_loader, teacher=teacher, student=student,
-        autoencoder=autoencoder, teacher_mean=teacher_mean,
+        autoencoder=autoencoder, comp_ae=comp_ae, comp_unet=comp_unet, cfa=cfa,
+        teacher_mean=teacher_mean,
         teacher_std=teacher_std, desc='Final map normalization')
     q_eff_start, q_eff_end, q_seg_start, q_seg_end = score_normalization(
-        validation_loader=validation_loader, teacher=teacher, student=student, comp_ae=comp_ae, comp_unet=comp_unet,
+        validation_loader=validation_loader, teacher=teacher, student=student, comp_ae=comp_ae, comp_unet=comp_unet, cfa=cfa,
         autoencoder=autoencoder, teacher_mean=teacher_mean,
         teacher_std=teacher_std, q_st_start=q_st_start, q_st_end=q_st_end, q_ae_start=q_ae_start, q_ae_end=q_ae_end, desc='Final score normalization')
-    feature_vectors_mean, feature_vectors_covinv, feature_vectors_mean_seg, feature_vectors_covinv_seg, feature_vectors_mean_seg_area, feature_vectors_covinv_seg_area = extract_features_mahalanobis(train_loader, train_set, student, teacher_mean, teacher_std)
-    q_start_mah, q_end_mah = map_normalization_mahalanobis(validation_loader, student, teacher_mean, teacher_std, feature_vectors_covinv, feature_vectors_mean, feature_vectors_covinv_seg, feature_vectors_mean_seg, feature_vectors_covinv_seg_area, feature_vectors_mean_seg_area)
+    feature_vectors_mean, feature_vectors_covinv, feature_vectors_mean_seg, feature_vectors_covinv_seg, feature_vectors_mean_seg_area, feature_vectors_covinv_seg_area = extract_features_mahalanobis(train_loader, train_set, student, teacher_mean, teacher_std, comp_ae=comp_ae, comp_unet=comp_unet, cfa=cfa)
+    q_start_mah, q_end_mah = map_normalization_mahalanobis(validation_loader, student, teacher_mean, teacher_std, feature_vectors_covinv, feature_vectors_mean, feature_vectors_covinv_seg, feature_vectors_mean_seg, feature_vectors_covinv_seg_area, feature_vectors_mean_seg_area, comp_ae=comp_ae, comp_unet=comp_unet, cfa=cfa)
     auc, auc_img, auc_mlp, auc_comp = test(
-        test_set=test_set, teacher=teacher, student=student, comp_ae=comp_ae, comp_unet=comp_unet,
+        test_set=test_set, teacher=teacher, student=student, comp_ae=comp_ae, comp_unet=comp_unet, cfa=cfa,
         autoencoder=autoencoder, teacher_mean=teacher_mean,
         teacher_std=teacher_std, feature_vectors_covinv=feature_vectors_covinv, feature_vectors_mean=feature_vectors_mean, feature_vectors_covinv_seg=feature_vectors_covinv_seg, feature_vectors_mean_seg=feature_vectors_mean_seg, feature_vectors_covinv_seg_area=feature_vectors_covinv_seg_area, feature_vectors_mean_seg_area=feature_vectors_mean_seg_area,
         q_st_start=q_st_start, q_st_end=q_st_end, q_ae_start=q_ae_start, q_eff_start=q_eff_start, q_eff_end=q_eff_end, q_ae_end=q_ae_end, q_seg_start=q_seg_start, q_seg_end=q_seg_end, q_start_mah=q_start_mah, q_end_mah=q_end_mah, desc='Final inference')
@@ -343,7 +366,7 @@ def main():
     }
     log(train_output_dir,results)
 
-def test(test_set, teacher, student, autoencoder, comp_ae, comp_unet, 
+def test(test_set, teacher, student, autoencoder, comp_ae, comp_unet, cfa,
          teacher_mean, teacher_std,
          feature_vectors_covinv, feature_vectors_mean, feature_vectors_covinv_seg, feature_vectors_mean_seg, feature_vectors_covinv_seg_area, feature_vectors_mean_seg_area,
          q_st_start, q_st_end, q_ae_start, q_ae_end, q_eff_start, q_eff_end, q_seg_start, q_seg_end, q_start_mah, q_end_mah,
@@ -362,8 +385,9 @@ def test(test_set, teacher, student, autoencoder, comp_ae, comp_unet,
             image = image.cuda()
             seg = seg.cuda()
         map_combined, map_st, map_ae = predict(
-            image=image, teacher=teacher, student=student,
-            autoencoder=autoencoder, teacher_mean=teacher_mean,
+            image=image, seg=seg, teacher=teacher, student=student,
+            autoencoder=autoencoder, comp_ae=comp_ae, comp_unet=comp_unet, cfa=cfa,
+            teacher_mean=teacher_mean,
             teacher_std=teacher_std, q_st_start=q_st_start, q_st_end=q_st_end,
             q_ae_start=q_ae_start, q_ae_end=q_ae_end)
         
@@ -376,8 +400,13 @@ def test(test_set, teacher, student, autoencoder, comp_ae, comp_unet,
         map_comp = map_comp[0, 0].cpu().numpy()
 
 
-        mahalanobis_score = predict_mahalanobis(image=image, seg=seg, teacher=student, teacher_mean=teacher_mean, feature_vectors_covinv=feature_vectors_covinv, feature_vectors_mean=feature_vectors_mean, feature_vectors_covinv_seg=feature_vectors_covinv_seg, feature_vectors_mean_seg=feature_vectors_mean_seg, feature_vectors_covinv_seg_area=feature_vectors_covinv_seg_area, feature_vectors_mean_seg_area=feature_vectors_mean_seg_area,
-            teacher_std=teacher_std, q_start=q_start_mah, q_end=q_end_mah)
+        mahalanobis_score = predict_mahalanobis(image=image, seg=seg, teacher=student,
+            teacher_mean=teacher_mean, teacher_std=teacher_std,
+            comp_ae=comp_ae, comp_unet=comp_unet, cfa=cfa,
+            feature_vectors_covinv=feature_vectors_covinv, feature_vectors_mean=feature_vectors_mean,
+            feature_vectors_covinv_seg=feature_vectors_covinv_seg, feature_vectors_mean_seg=feature_vectors_mean_seg,
+            feature_vectors_covinv_seg_area=feature_vectors_covinv_seg_area, feature_vectors_mean_seg_area=feature_vectors_mean_seg_area,
+            q_start=q_start_mah, q_end=q_end_mah)
         defect_class = os.path.basename(os.path.dirname(path))
 
         y_true_image = 0 if defect_class == 'good' else 1
@@ -426,13 +455,23 @@ def predict_comp_map(seg, comp_ae, comp_unet):
     return pred_mask
 
 @torch.no_grad()
-def predict(image, teacher, student, autoencoder, teacher_mean, teacher_std,
+def predict(image, seg, teacher, student, autoencoder, comp_ae, comp_unet, cfa,
+            teacher_mean, teacher_std,
             q_st_start=None, q_st_end=None, q_ae_start=None, q_ae_end=None):
     teacher_output = teacher(image)
     student_output = student(image)
     autoencoder_output = autoencoder(image)
     teacher_output = (teacher_output - teacher_mean) / teacher_std
-    map_st = torch.mean((teacher_output - student_output[:, :out_channels])**2,
+
+    # CFA: obtain semantic encoder features and fuse with appearance features
+    seg_for_cfa = seg.unsqueeze(0) if seg.dim() == 3 else seg
+    seg_recon_cfa = comp_ae(seg_for_cfa).softmax(dim=1)
+    unet_input_cfa = torch.cat([seg_for_cfa, seg_recon_cfa], dim=1)
+    _, enc_feat = comp_unet(unet_input_cfa, return_encoder_feat=True)
+    app_feat = student_output[:, :out_channels]
+    fused_feat = cfa(app_feat, enc_feat)
+
+    map_st = torch.mean((teacher_output - fused_feat)**2,
                         dim=1, keepdim=True)
     map_ae = torch.mean((autoencoder_output -
                          student_output[:, out_channels:])**2,
@@ -449,10 +488,22 @@ def predict(image, teacher, student, autoencoder, teacher_mean, teacher_std,
     return map_combined, map_st, map_ae
 
 @torch.no_grad()
-def predict_mahalanobis(image, seg, teacher, teacher_mean, teacher_std, feature_vectors_covinv, feature_vectors_mean, feature_vectors_covinv_seg, feature_vectors_mean_seg, feature_vectors_covinv_seg_area, feature_vectors_mean_seg_area, q_start=None, q_end=None):
-    teacher_output = teacher(image)[:,:384,:,:]
-    
-    teacher_avg_vec = teacher_output.mean(dim=(2,3)).squeeze().detach().cpu().numpy() -  feature_vectors_mean
+def predict_mahalanobis(image, seg, teacher, teacher_mean, teacher_std,
+                        comp_ae, comp_unet, cfa,
+                        feature_vectors_covinv, feature_vectors_mean,
+                        feature_vectors_covinv_seg, feature_vectors_mean_seg,
+                        feature_vectors_covinv_seg_area, feature_vectors_mean_seg_area,
+                        q_start=None, q_end=None):
+    app_feat_full = teacher(image)[:, :384, :, :]
+
+    # CFA: fuse appearance features with composition encoder features
+    seg_for_cfa = seg.unsqueeze(0) if seg.dim() == 3 else seg
+    seg_recon_cfa = comp_ae(seg_for_cfa).softmax(dim=1)
+    unet_input_cfa = torch.cat([seg_for_cfa, seg_recon_cfa], dim=1)
+    _, enc_feat = comp_unet(unet_input_cfa, return_encoder_feat=True)
+    teacher_output = cfa(app_feat_full, enc_feat)
+
+    teacher_avg_vec = teacher_output.mean(dim=(2,3)).squeeze().detach().cpu().numpy() - feature_vectors_mean
     mahalanobis_distance = {}
     mahalanobis_distance["full"] = np.sqrt(
         max(
@@ -494,7 +545,7 @@ def predict_mahalanobis(image, seg, teacher, teacher_mean, teacher_std, feature_
         return mahalanobis_distance
 
 @torch.no_grad()
-def score_normalization(validation_loader, teacher, student, autoencoder, comp_ae, comp_unet,
+def score_normalization(validation_loader, teacher, student, autoencoder, comp_ae, comp_unet, cfa,
                       teacher_mean, teacher_std, q_st_start, q_st_end, q_ae_start, q_ae_end, desc='Score normalization'):
     eff_scores = []
     comp_scores = []
@@ -508,8 +559,9 @@ def score_normalization(validation_loader, teacher, student, autoencoder, comp_a
                 seg = seg.cuda()
             image = normalize(image)
             map_combined, map_st, map_ae = predict(
-                image=image, teacher=teacher, student=student,
-                autoencoder=autoencoder, teacher_mean=teacher_mean,
+                image=image, seg=seg, teacher=teacher, student=student,
+                autoencoder=autoencoder, comp_ae=comp_ae, comp_unet=comp_unet, cfa=cfa,
+                teacher_mean=teacher_mean,
                 teacher_std=teacher_std, q_st_start=q_st_start, q_st_end=q_st_end, q_ae_start=q_ae_start, q_ae_end=q_ae_end)
             
             eff_score = torch.max(map_combined).cpu().numpy()
@@ -530,21 +582,23 @@ def score_normalization(validation_loader, teacher, student, autoencoder, comp_a
 
 @torch.no_grad()
 def map_normalization(validation_loader, teacher, student, autoencoder,
+                      comp_ae, comp_unet, cfa,
                       teacher_mean, teacher_std, desc='Map normalization'):
     maps_st = []
     maps_ae = []
     # ignore augmented ae image
     for image, seg, _, _, _ in tqdm(validation_loader, desc=desc):
         image = image[0]
-        
+
         seg = seg[0]
         if on_gpu:
             image = image.cuda()
             seg = seg.cuda()
         image = normalize(image)
         map_combined, map_st, map_ae = predict(
-            image=image, teacher=teacher, student=student,
-            autoencoder=autoencoder, teacher_mean=teacher_mean,
+            image=image, seg=seg, teacher=teacher, student=student,
+            autoencoder=autoencoder, comp_ae=comp_ae, comp_unet=comp_unet, cfa=cfa,
+            teacher_mean=teacher_mean,
             teacher_std=teacher_std)
         
         
@@ -597,7 +651,8 @@ def get_mahalanobis_prediction(seg, k, teacher_output):
     return teacher_avg_vec_mask, area
 
 @torch.no_grad()
-def extract_features_mahalanobis(train_loader, train_set, teacher, teacher_mean, teacher_std):
+def extract_features_mahalanobis(train_loader, train_set, teacher, teacher_mean, teacher_std,
+                                  comp_ae, comp_unet, cfa):
     tqdm_obj = tqdm(range(len(train_set)), desc="Mahalanobis Feature Extractor")
     feat_vectors = []
     feat_vectors_seg = defaultdict(list)
@@ -605,18 +660,24 @@ def extract_features_mahalanobis(train_loader, train_set, teacher, teacher_mean,
     for iteration, (img, seg, _, _, _) in zip(
             tqdm_obj, train_loader):
         image_st, image_ae = img
-        
+
         if on_gpu:
             image_st = image_st.cuda()
             seg = seg.cuda()
 
         image_st = normalize(image_st)
         with torch.no_grad():
-            teacher_output_st = teacher(image_st)[:,:384,:,:]
-    
+            app_feat_st = teacher(image_st)[:, :384, :, :]
+
+            # CFA: fuse appearance features with composition encoder features
+            seg_recon_cfa = comp_ae(seg).softmax(dim=1)
+            unet_input_cfa = torch.cat([seg, seg_recon_cfa], dim=1)
+            _, enc_feat = comp_unet(unet_input_cfa, return_encoder_feat=True)
+            teacher_output_st = cfa(app_feat_st, enc_feat)
+
             teacher_avg_vec = teacher_output_st.mean(dim=(2,3)).squeeze().detach().cpu().numpy()
             feat_vectors.append(teacher_avg_vec)
-            
+
             for k in range(seg.shape[1]):
                 teacher_avg_vec_mask, area = get_mahalanobis_prediction(seg, k, teacher_output_st)
                 feat_vectors_seg[k].append(teacher_avg_vec_mask)
@@ -651,19 +712,25 @@ def extract_features_mahalanobis(train_loader, train_set, teacher, teacher_mean,
 
 @torch.no_grad()
 def map_normalization_mahalanobis(validation_loader, teacher,
-                      teacher_mean, teacher_std, feature_vectors_covinv, feature_vectors_mean, feature_vectors_covinv_seg, feature_vectors_mean_seg, feature_vectors_covinv_seg_area, feature_vectors_mean_seg_area, desc='Map normalization Mahalanobis'):
+                      teacher_mean, teacher_std, feature_vectors_covinv, feature_vectors_mean, feature_vectors_covinv_seg, feature_vectors_mean_seg, feature_vectors_covinv_seg_area, feature_vectors_mean_seg_area,
+                      comp_ae, comp_unet, cfa,
+                      desc='Map normalization Mahalanobis'):
     maps = defaultdict(list)
 
     for image, seg, _, _, _ in tqdm(validation_loader, desc=desc):
         image = image[0]
-        
+
         if on_gpu:
             image = image.cuda()
-            seg = seg.cuda()[0,:]
+            seg = seg.cuda()[0, :]
         image = normalize(image)
         scores = predict_mahalanobis(
-            image=image, seg=seg, teacher=teacher, teacher_mean=teacher_mean, feature_vectors_covinv=feature_vectors_covinv, feature_vectors_mean=feature_vectors_mean, feature_vectors_covinv_seg=feature_vectors_covinv_seg, feature_vectors_mean_seg=feature_vectors_mean_seg, feature_vectors_covinv_seg_area=feature_vectors_covinv_seg_area, feature_vectors_mean_seg_area=feature_vectors_mean_seg_area,
-            teacher_std=teacher_std)
+            image=image, seg=seg, teacher=teacher, teacher_mean=teacher_mean,
+            teacher_std=teacher_std,
+            comp_ae=comp_ae, comp_unet=comp_unet, cfa=cfa,
+            feature_vectors_covinv=feature_vectors_covinv, feature_vectors_mean=feature_vectors_mean,
+            feature_vectors_covinv_seg=feature_vectors_covinv_seg, feature_vectors_mean_seg=feature_vectors_mean_seg,
+            feature_vectors_covinv_seg_area=feature_vectors_covinv_seg_area, feature_vectors_mean_seg_area=feature_vectors_mean_seg_area)
         
 
         for k in scores.keys():

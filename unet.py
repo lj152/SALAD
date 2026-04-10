@@ -340,9 +340,12 @@ class UNet(nn.Module):
         f = self.final(self.act(self.norm(x)))
         return f
 
-    def forward(self, x: torch.Tensor):
+    def forward(self, x: torch.Tensor, return_encoder_feat: bool = False):
         x = self.prepare_start(x)
-        x, h = self.encode(x)
+        enc_out, h = self.encode(x)
         # x = self.middle_block(x)
-        x = self.decode(x, h)
-        return self.final_output(x)
+        x = self.decode(enc_out, h)
+        output = self.final_output(x)
+        if return_encoder_feat:
+            return output, enc_out
+        return output

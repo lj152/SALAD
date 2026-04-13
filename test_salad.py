@@ -64,14 +64,12 @@ def test_all():
     validation_loader = DataLoader(validation_set, batch_size=1)
     
 
-    teacher = torch.load(f"{train_output_dir}/teacher_final.pth")
-    autoencoder = torch.load(f"{train_output_dir}/autoencoder_final.pth")
-    student = torch.load(f"{train_output_dir}/student_final.pth")
-    comp_ae = torch.load(f"{train_output_dir}/comp_autoencoder_final.pth")
-    comp_unet = torch.load(f"{train_output_dir}/comp_unet_final.pth")
-    
-
-    # teacher frozen
+    teacher = torch.load(f"{train_output_dir}/teacher_final.pth", weights_only=False)
+    autoencoder = torch.load(f"{train_output_dir}/autoencoder_final.pth", weights_only=False)
+    student = torch.load(f"{train_output_dir}/student_final.pth", weights_only=False)
+    comp_ae = torch.load(f"{train_output_dir}/comp_autoencoder_final.pth", weights_only=False)
+    comp_unet = torch.load(f"{train_output_dir}/comp_unet_final.pth", weights_only=False)
+    cfa = torch.load(f"{train_output_dir}/cfa_final.pth", weights_only=False)
 
     if on_gpu:
         teacher.cuda()
@@ -79,31 +77,40 @@ def test_all():
         autoencoder.cuda()
         comp_ae.cuda()
         comp_unet.cuda()
+        cfa.cuda()
 
     teacher.eval()
     student.eval()
     autoencoder.eval()
     comp_ae.eval()
     comp_unet.eval()
+    cfa.eval()
 
     teacher_mean, teacher_std = teacher_normalization(teacher, train_loader)    
 
     q_st_start, q_st_end, q_ae_start, q_ae_end = map_normalization(
         validation_loader=validation_loader, teacher=teacher, student=student,
-        autoencoder=autoencoder, teacher_mean=teacher_mean,
+        autoencoder=autoencoder, comp_ae=comp_ae, comp_unet=comp_unet, cfa=cfa,
+        teacher_mean=teacher_mean,
         teacher_std=teacher_std, desc='Final map normalization')
     q_eff_start, q_eff_end, q_seg_start, q_seg_end = score_normalization(
-        validation_loader=validation_loader, teacher=teacher, student=student, comp_ae=comp_ae, comp_unet=comp_unet,
+        validation_loader=validation_loader, teacher=teacher, student=student, comp_ae=comp_ae, comp_unet=comp_unet, cfa=cfa,
         autoencoder=autoencoder, teacher_mean=teacher_mean,
         teacher_std=teacher_std, q_st_start=q_st_start, q_st_end=q_st_end, q_ae_start=q_ae_start, q_ae_end=q_ae_end, desc='Final score normalization')
-    feature_vectors_mean, feature_vectors_covinv, feature_vectors_mean_seg, feature_vectors_covinv_seg, feature_vectors_mean_seg_area, feature_vectors_covinv_seg_area = extract_features_mahalanobis(train_loader, train_set, student, teacher_mean, teacher_std)
-    q_start_mah, q_end_mah = map_normalization_mahalanobis(validation_loader, student, teacher_mean, teacher_std, feature_vectors_covinv, feature_vectors_mean, feature_vectors_covinv_seg, feature_vectors_mean_seg, feature_vectors_covinv_seg_area, feature_vectors_mean_seg_area)
-    auc, auc_img, auc_mlp, auc_comp = test(
-        test_set=test_set, teacher=teacher, student=student, comp_ae=comp_ae, comp_unet=comp_unet,
+    feature_vectors_mean, feature_vectors_covinv, feature_vectors_mean_seg, feature_vectors_covinv_seg, feature_vectors_mean_seg_area, feature_vectors_covinv_seg_area = extract_features_mahalanobis(train_loader, train_set, student, teacher_mean, teacher_std, comp_ae=comp_ae, comp_unet=comp_unet, cfa=cfa)
+    q_start_mah, q_end_mah = map_normalization_mahalanobis(validation_loader, student, teacher_mean, teacher_std, feature_vectors_covinv, feature_vectors_mean, feature_vectors_covinv_seg, feature_vectors_mean_seg, feature_vectors_covinv_seg_area, feature_vectors_mean_seg_area, comp_ae=comp_ae, comp_unet=comp_unet, cfa=cfa)
+    (auc, auc_img, auc_mlp, auc_comp,
+     auc_log, auc_str, auc_log_mah, auc_str_mah,
+     auc_log_no_mah, auc_str_no_mah, auc_log_comp, auc_str_comp) = test(
+        test_set=test_set, teacher=teacher, student=student, comp_ae=comp_ae, comp_unet=comp_unet, cfa=cfa,
         autoencoder=autoencoder, teacher_mean=teacher_mean,
         teacher_std=teacher_std, feature_vectors_covinv=feature_vectors_covinv, feature_vectors_mean=feature_vectors_mean, feature_vectors_covinv_seg=feature_vectors_covinv_seg, feature_vectors_mean_seg=feature_vectors_mean_seg, feature_vectors_covinv_seg_area=feature_vectors_covinv_seg_area, feature_vectors_mean_seg_area=feature_vectors_mean_seg_area,
         q_st_start=q_st_start, q_st_end=q_st_end, q_ae_start=q_ae_start, q_eff_start=q_eff_start, q_eff_end=q_eff_end, q_ae_end=q_ae_end, q_seg_start=q_seg_start, q_seg_end=q_seg_end, q_start_mah=q_start_mah, q_end_mah=q_end_mah, desc='Final inference')
     print('Final image auc: {:.4f}, img {:.4f}, mlp {:.4f}, comp {:.4f}'.format(auc, auc_img, auc_mlp, auc_comp))
+    print("AUC Breakdown - All Logical: {:.4f}, Struct: {:.4f}".format(auc_log, auc_str))
+    print("Maha Logical: {:.4f}, Struct: {:.4f}".format(auc_log_mah, auc_str_mah))
+    print("Img Logical: {:.4f}, Struct: {:.4f}".format(auc_log_no_mah, auc_str_no_mah))
+    print("Comp Logical: {:.4f}, Struct: {:.4f}".format(auc_log_comp, auc_str_comp))
     results = {
         "Iteration": [-1],
         "Category": [config.category],

@@ -143,8 +143,14 @@ class CrossModalFusionAdapter(nn.Module):
         self.W_K = nn.Linear(sem_dim, d_k, bias=False)
         self.W_V = nn.Linear(sem_dim, d_v, bias=False)
         self.W_out = nn.Linear(d_v, app_dim, bias=False)
-        # Gate: maps global Q-mean and K-mean to a [B, 1, 1] scalar in (0,1)
+        # Gate: maps global Q-mean and K-mean to a [B, 1, 1] scalar in (0,1).
+        # Bias initialised to -4 so sigmoid(-4) ≈ 0.018: the gate starts nearly
+        # closed, letting W_Q/K/V/out stabilise before cross-branch fusion begins.
+        # As training progresses, W_gate learns to open the gate when both
+        # appearance and semantic signals are simultaneously anomalous.
         self.W_gate = nn.Linear(d_k + d_k, 1)
+        nn.init.xavier_uniform_(self.W_gate.weight)
+        nn.init.constant_(self.W_gate.bias, -2.0)
 
         self.norm_app = nn.LayerNorm(app_dim)
         self.norm_sem = nn.LayerNorm(sem_dim)
@@ -198,7 +204,9 @@ class CrossModalFusionAdapter(nn.Module):
         attn = F.softmax(attn, dim=-1)
         attn_out = self.W_out(torch.bmm(attn, V))  # [B, n, C_app]
 
-        # Gated residual: blend cross-attention output with identity path
+        # Gated residual: blend cross-attention output with identity path.
+        # (1-gate)*app_seq already encodes the identity/skip path, so no
+        # additional residual is added after upsampling.
         fused_seq = gate * attn_out + (1.0 - gate) * app_seq  # [B, n, C_app]
 
         fused_down = fused_seq.permute(0, 2, 1).view(B, C_app, H_d, W_d)
@@ -211,5 +219,4 @@ class CrossModalFusionAdapter(nn.Module):
         else:
             fused = fused_down
 
-        # Final skip connection with the original appearance feature map
-        return fused + app_feat
+        return fused

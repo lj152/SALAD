@@ -21,12 +21,30 @@ from torchvision.ops.focal_loss import sigmoid_focal_loss
 from logger import log
 from dice_loss import DiceLoss
 from argparser import get_argparse
+from focal_loss import FocalLoss
 
 # constants
 seed = 42
 on_gpu = torch.cuda.is_available()
 out_channels = 384
 image_size = 256
+
+# CFA auxiliary losses: student and comp_unet do not train CFA before CFA_WARMUP_STEPS.
+# Contrast only backprops through fused_anom; anchor through fused_normal — shared CFA
+# weights let contrast overwhelm identity unless anchor is relatively strong and contrast weak.
+CFA_WARMUP_STEPS = 5000
+CFA_CONTRAST_START = 7000  # steps [CFA_WARMUP_STEPS, CFA_CONTRAST_START): anchor only
+CFA_MARGIN = 0.08  # slightly easier than 0.1 so ranking can escape dn≈da plateau
+CFA_ANCHOR_COEF = 1.0  # MSE(fused, app); was 0.1 → too weak vs contrast
+# Plateau: cfa_contrast == CFA_CONTRAST_COEF * CFA_MARGIN (e.g. 0.0096) means dist_anom≈dist_normal.
+CFA_CONTRAST_COEF = 0.12
+# Extra L2 on hinge when positive — stronger gradient near dn≈da without changing the optimum (hinge=0).
+CFA_CONTRAST_QUAD_COEF = 3.0
+
+# Img-branch anomaly map (map_st): use raw student–teacher distance. CFA(app, sem) can
+# hurt structural AUC (texture/defects) because fusion mixes in composition features.
+# Mahalanobis / comp paths still use CFA in predict_mahalanobis & extract_features_mahalanobis.
+USE_CFA_IN_IMG_BRANCH = False
 
 
 default_transform = transforms.Compose([
@@ -134,7 +152,7 @@ def main():
     
     teacher = get_pdn_medium(out_channels=out_channels)
     student = get_pdn_medium(out_channels=2 * out_channels)
-    teacher = torch.load(config.weights)
+    teacher = torch.load(config.weights, weights_only=False)
     autoencoder = get_autoencoder(out_channels=out_channels)
     comp_ae = AutoEncoder({})
     comp_unet = UNet({})
@@ -163,21 +181,16 @@ def main():
 
     optimizer = torch.optim.Adam(
         [{"params": list(student.parameters()) + list(autoencoder.parameters())},
-         {"params": (list(comp_ae.parameters()) + list(comp_unet.parameters())
-                     + list(cfa.parameters())), "lr": 1e-5}],
+         {"params": list(comp_ae.parameters()) + list(comp_unet.parameters()), "lr": 1e-5},
+         {"params": list(cfa.parameters()), "lr": 4e-5}],
         lr=1e-4, weight_decay=1e-5)
     scheduler = torch.optim.lr_scheduler.StepLR(
         optimizer, step_size=int(0.95 * config.train_steps), gamma=0.1)
     
     weights = get_weights(train_loader)
     focal_loss = sigmoid_focal_loss
-    multiclass_focal_loss = torch.hub.load(
-        'adeelh/pytorch-multi-class-focal-loss',
-        model='FocalLoss',
-        alpha=torch.tensor(weights),
-        gamma=2,
-        reduction='mean',
-        force_reload=False
+    multiclass_focal_loss = FocalLoss(
+        alpha=weights, gamma=2, reduction='mean'
     ).cuda()
     dice_loss_f = DiceLoss(weights).cuda()
     
@@ -207,20 +220,31 @@ def main():
             teacher_output_st = (teacher_output_st - teacher_mean) / teacher_std
 
         # Composition branch: run first to obtain encoder features for CFA
-        seg_recon = comp_ae(anom_seg).softmax(dim=1)
+        # seg_logits: raw output for FocalLoss (expects logits, applies log_softmax internally)
+        # seg_recon:  softmaxed probabilities for UNet input, CFA, and dice loss
+        seg_logits = comp_ae(anom_seg)
+        seg_recon = seg_logits.softmax(dim=1)
         unet_input = torch.cat([anom_seg, seg_recon], dim=1)
         pred_mask, enc_feat = comp_unet(unet_input, return_encoder_feat=True)
         pred_mask = pred_mask.squeeze(1)
-        # enc_feat: [2*B, 512, H/8, W/8] — take only the first B slices to
-        # match the image_st batch size (the anomaly-augmented samples)
-        sem_feat_st = enc_feat[:image_st.shape[0]]
+        # enc_feat: [2*B, 512, H/8, W/8]
+        # anom_seg batch layout: [corrupted(0..B-1), clean(B..2B-1)]
+        # image_st is a clean normal image → use clean composition encoder features
+        # enc_feat layout: [corrupted(0), clean(1)]
+        # Use BOTH for contrastive CFA training:
+        #   sem_clean: clean composition → CFA output should stay close to teacher
+        #   sem_anom:  corrupted composition → CFA output should diverge from teacher
+        sem_clean = enc_feat[image_st.shape[0]:]   # [B, 512, H', W']
+        sem_anom  = enc_feat[:image_st.shape[0]]   # [B, 512, H', W']
 
-        # Student forward + CFA cross-branch fusion
+        # Student forward: loss_st uses raw student features (no CFA) so the
+        # student maintains a clean, independent teacher-alignment objective.
+        # CFA is only used in the contrastive loss and at test time (Mahalanobis
+        # branch), where it amplifies anomalies without disturbing ST training.
         student_output_full_st = student(image_st)
         app_feat_st = student_output_full_st[:, :out_channels]
-        fused_feat_st = cfa(app_feat_st, sem_feat_st)
 
-        distance_st = (teacher_output_st - fused_feat_st) ** 2
+        distance_st = (teacher_output_st - app_feat_st) ** 2
         d_hard = torch.quantile(distance_st, q=0.999)
         loss_hard = torch.mean(distance_st[distance_st >= d_hard])
 
@@ -242,20 +266,80 @@ def main():
         loss_stae = torch.mean(distance_stae)
 
 
-        loss_comp_recon = multiclass_focal_loss(seg_recon, seg) + dice_loss_f(seg_recon, seg)
+        loss_comp_recon = multiclass_focal_loss(seg_logits, seg) + dice_loss_f(seg_recon, seg)
         loss_comp_mask = 5*focal_loss(pred_mask, mask).mean() + F.l1_loss(nn.Sigmoid()(pred_mask), mask)
 
-        loss_total = loss_st + loss_ae + loss_stae + loss_comp_recon + loss_comp_mask
+        # --- CFA contrastive loss (active after warmup) ---
+        # Teach the gate to open when composition is anomalous:
+        #   normal pair  (clean app + clean comp) → distance should stay LOW
+        #   anomalous pair (clean app + corrupted comp) → distance should be HIGHER
+        # A margin-ranking loss creates this directional gradient without
+        # requiring per-pixel anomaly supervision.
+        if iteration >= CFA_WARMUP_STEPS:
+            # Detach app + semantics so CFA losses do NOT backprop into student or comp
+            # branches (otherwise anchor/contrast fight loss_comp_* and hurt Comp AUC).
+            app_cfa = app_feat_st.detach()
+            sem_clean_cfa = sem_clean.detach()
+            sem_anom_cfa = sem_anom.detach()
+
+            # Anchor loss: CFA clean output should stay close to the input
+            # appearance features. This prevents dist_normal from drifting upward
+            # (since teacher ≈ student via loss_st, anchoring fused_normal ≈ app_feat_st
+            # keeps dist_normal bounded and breaks the positive-feedback loop).
+            fused_normal_grad = cfa(app_cfa, sem_clean_cfa)
+            loss_cfa_anchor = (
+                CFA_ANCHOR_COEF
+                * ((fused_normal_grad - app_cfa) ** 2).mean()
+            )
+
+            with torch.no_grad():
+                dist_normal = ((teacher_output_st - fused_normal_grad.detach()) ** 2).mean()
+
+            # Anomalous composition fused with the same clean appearance
+            fused_anom = cfa(app_cfa, sem_anom_cfa)
+            dist_anom = ((teacher_output_st - fused_anom) ** 2).mean()
+
+            # Contrast only after CFA_CONTRAST_START so CFA first learns near-identity
+            # on the clean path (anchor-only phase); then add weak ranking loss.
+            if iteration >= CFA_CONTRAST_START:
+                hinge = CFA_MARGIN + dist_normal - dist_anom
+                loss_cfa_contrast = CFA_CONTRAST_COEF * (
+                    F.relu(hinge)
+                    + CFA_CONTRAST_QUAD_COEF * (F.relu(hinge) ** 2)
+                )
+            else:
+                loss_cfa_contrast = torch.tensor(0.0, device=image_st.device)
+
+            # Use print(flush=True): tqdm.write can render as blank lines on some Windows terminals.
+            if iteration % 1000 == 0:
+                phase = "contrast" if iteration >= CFA_CONTRAST_START else "anchor_only"
+                print(
+                    "[CFA] step {} ({}) dist_n={:.6f} dist_a={:.6f} gap={:.6f}".format(
+                        iteration,
+                        phase,
+                        dist_normal.item(),
+                        dist_anom.item(),
+                        (dist_anom - dist_normal).item(),
+                    ),
+                    flush=True,
+                )
+        else:
+            loss_cfa_anchor = torch.tensor(0.0, device=image_st.device)
+            loss_cfa_contrast = torch.tensor(0.0, device=image_st.device)
+
+        loss_total = loss_st + loss_ae + loss_stae + loss_comp_recon + loss_comp_mask + loss_cfa_contrast + loss_cfa_anchor
 
         optimizer.zero_grad()
         loss_total.backward()
+        torch.nn.utils.clip_grad_norm_(cfa.parameters(), max_norm=1.0)
         optimizer.step()
         scheduler.step()
 
         if iteration % 10 == 0:
             tqdm_obj.set_description(
-                # "Current loss: {:.4f}".format(loss_total.item()))
-                "Current loss: {:.4f}, comp recon loss {:.4f}, comp disc loss {:.4f}".format(loss_total.item(), loss_comp_recon.item(), loss_comp_mask.item()))
+                "loss {:.4f} | comp_recon {:.4f} | comp_mask {:.4f} | cfa_contrast {:.4f} | cfa_anchor {:.4f}".format(
+                    loss_total.item(), loss_comp_recon.item(),
+                    loss_comp_mask.item(), loss_cfa_contrast.item(), loss_cfa_anchor.item()))
 
 
         if iteration % 10000 == 0:
@@ -295,7 +379,9 @@ def main():
                 teacher_std=teacher_std, q_st_start=q_st_start, q_st_end=q_st_end, q_ae_start=q_ae_start, q_ae_end=q_ae_end, desc='Final score normalization')
             feature_vectors_mean, feature_vectors_covinv, feature_vectors_mean_seg, feature_vectors_covinv_seg, feature_vectors_mean_seg_area, feature_vectors_covinv_seg_area = extract_features_mahalanobis(train_loader, train_set, student, teacher_mean, teacher_std, comp_ae=comp_ae, comp_unet=comp_unet, cfa=cfa)
             q_start_mah, q_end_mah = map_normalization_mahalanobis(validation_loader, student, teacher_mean, teacher_std, feature_vectors_covinv, feature_vectors_mean, feature_vectors_covinv_seg, feature_vectors_mean_seg, feature_vectors_covinv_seg_area, feature_vectors_mean_seg_area, comp_ae=comp_ae, comp_unet=comp_unet, cfa=cfa)
-            auc, auc_img, auc_mlp, auc_comp = test(
+            (auc, auc_img, auc_mlp, auc_comp,
+             auc_log, auc_str, auc_log_mah, auc_str_mah,
+             auc_log_no_mah, auc_str_no_mah, auc_log_comp, auc_str_comp) = test(
                 test_set=test_set, teacher=teacher, student=student, comp_ae=comp_ae, comp_unet=comp_unet, cfa=cfa,
                 autoencoder=autoencoder, teacher_mean=teacher_mean,
                 teacher_std=teacher_std, feature_vectors_covinv=feature_vectors_covinv, feature_vectors_mean=feature_vectors_mean, feature_vectors_covinv_seg=feature_vectors_covinv_seg, feature_vectors_mean_seg=feature_vectors_mean_seg, feature_vectors_covinv_seg_area=feature_vectors_covinv_seg_area, feature_vectors_mean_seg_area=feature_vectors_mean_seg_area,
@@ -308,7 +394,15 @@ def main():
                 "AUC": [auc],
                 "AUC Img": [auc_img],
                 "AUC Maha": [auc_mlp],
-                "AUC Comp": [auc_comp]
+                "AUC Comp": [auc_comp],
+                "All Logical": [auc_log],
+                "All Struct": [auc_str],
+                "Maha Logical": [auc_log_mah],
+                "Maha Struct": [auc_str_mah],
+                "Img Logical": [auc_log_no_mah],
+                "Img Struct": [auc_str_no_mah],
+                "Comp Logical": [auc_log_comp],
+                "Comp Struct": [auc_str_comp],
             }
             log(train_output_dir,results)
             # teacher frozen
@@ -350,7 +444,9 @@ def main():
         teacher_std=teacher_std, q_st_start=q_st_start, q_st_end=q_st_end, q_ae_start=q_ae_start, q_ae_end=q_ae_end, desc='Final score normalization')
     feature_vectors_mean, feature_vectors_covinv, feature_vectors_mean_seg, feature_vectors_covinv_seg, feature_vectors_mean_seg_area, feature_vectors_covinv_seg_area = extract_features_mahalanobis(train_loader, train_set, student, teacher_mean, teacher_std, comp_ae=comp_ae, comp_unet=comp_unet, cfa=cfa)
     q_start_mah, q_end_mah = map_normalization_mahalanobis(validation_loader, student, teacher_mean, teacher_std, feature_vectors_covinv, feature_vectors_mean, feature_vectors_covinv_seg, feature_vectors_mean_seg, feature_vectors_covinv_seg_area, feature_vectors_mean_seg_area, comp_ae=comp_ae, comp_unet=comp_unet, cfa=cfa)
-    auc, auc_img, auc_mlp, auc_comp = test(
+    (auc, auc_img, auc_mlp, auc_comp,
+     auc_log, auc_str, auc_log_mah, auc_str_mah,
+     auc_log_no_mah, auc_str_no_mah, auc_log_comp, auc_str_comp) = test(
         test_set=test_set, teacher=teacher, student=student, comp_ae=comp_ae, comp_unet=comp_unet, cfa=cfa,
         autoencoder=autoencoder, teacher_mean=teacher_mean,
         teacher_std=teacher_std, feature_vectors_covinv=feature_vectors_covinv, feature_vectors_mean=feature_vectors_mean, feature_vectors_covinv_seg=feature_vectors_covinv_seg, feature_vectors_mean_seg=feature_vectors_mean_seg, feature_vectors_covinv_seg_area=feature_vectors_covinv_seg_area, feature_vectors_mean_seg_area=feature_vectors_mean_seg_area,
@@ -362,7 +458,15 @@ def main():
         "AUC": [auc],
         "AUC Img": [auc_img],
         "AUC Maha": [auc_mlp],
-        "AUC Comp": [auc_comp]
+        "AUC Comp": [auc_comp],
+        "All Logical": [auc_log],
+        "All Struct": [auc_str],
+        "Maha Logical": [auc_log_mah],
+        "Maha Struct": [auc_str_mah],
+        "Img Logical": [auc_log_no_mah],
+        "Img Struct": [auc_str_no_mah],
+        "Comp Logical": [auc_log_comp],
+        "Comp Struct": [auc_str_comp],
     }
     log(train_output_dir,results)
 
@@ -440,7 +544,11 @@ def test(test_set, teacher, student, autoencoder, comp_ae, comp_unet, cfa,
     print(f"Img Logical: {auc_log_no_mah*100}, Struct: {auc_str_no_mah*100}")
     print(f"Comp Logical: {auc_log_comp*100}, Struct: {auc_str_comp*100}")
     print("")
-    return auc * 100, auc_img * 100 , auc_mlp * 100, auc_comp*100
+    return (auc * 100, auc_img * 100, auc_mlp * 100, auc_comp * 100,
+            auc_log * 100, auc_str * 100,
+            auc_log_mah * 100, auc_str_mah * 100,
+            auc_log_no_mah * 100, auc_str_no_mah * 100,
+            auc_log_comp * 100, auc_str_comp * 100)
 
 @torch.no_grad()
 def predict_comp_map(seg, comp_ae, comp_unet):
@@ -463,15 +571,17 @@ def predict(image, seg, teacher, student, autoencoder, comp_ae, comp_unet, cfa,
     autoencoder_output = autoencoder(image)
     teacher_output = (teacher_output - teacher_mean) / teacher_std
 
-    # CFA: obtain semantic encoder features and fuse with appearance features
-    seg_for_cfa = seg.unsqueeze(0) if seg.dim() == 3 else seg
-    seg_recon_cfa = comp_ae(seg_for_cfa).softmax(dim=1)
-    unet_input_cfa = torch.cat([seg_for_cfa, seg_recon_cfa], dim=1)
-    _, enc_feat = comp_unet(unet_input_cfa, return_encoder_feat=True)
     app_feat = student_output[:, :out_channels]
-    fused_feat = cfa(app_feat, enc_feat)
+    if USE_CFA_IN_IMG_BRANCH:
+        seg_for_cfa = seg.unsqueeze(0) if seg.dim() == 3 else seg
+        seg_recon_cfa = comp_ae(seg_for_cfa).softmax(dim=1)
+        unet_input_cfa = torch.cat([seg_for_cfa, seg_recon_cfa], dim=1)
+        _, enc_feat = comp_unet(unet_input_cfa, return_encoder_feat=True)
+        st_feat = cfa(app_feat, enc_feat)
+    else:
+        st_feat = app_feat
 
-    map_st = torch.mean((teacher_output - fused_feat)**2,
+    map_st = torch.mean((teacher_output - st_feat) ** 2,
                         dim=1, keepdim=True)
     map_ae = torch.mean((autoencoder_output -
                          student_output[:, out_channels:])**2,
@@ -494,16 +604,20 @@ def predict_mahalanobis(image, seg, teacher, teacher_mean, teacher_std,
                         feature_vectors_covinv_seg, feature_vectors_mean_seg,
                         feature_vectors_covinv_seg_area, feature_vectors_mean_seg_area,
                         q_start=None, q_end=None):
-    app_feat_full = teacher(image)[:, :384, :, :]
+    # Use the student network (same as training) rather than teacher,
+    # since the CFA was trained with student features as Q.
+    # The Mahalanobis normal model was also fitted on student features
+    # (see extract_features_mahalanobis: teacher=student is passed at call site).
+    student_feat = teacher(image)[:, :384, :, :]   # note: caller passes student as 'teacher'
 
-    # CFA: fuse appearance features with composition encoder features
+    # CFA: fuse student appearance features with composition encoder features
     seg_for_cfa = seg.unsqueeze(0) if seg.dim() == 3 else seg
     seg_recon_cfa = comp_ae(seg_for_cfa).softmax(dim=1)
     unet_input_cfa = torch.cat([seg_for_cfa, seg_recon_cfa], dim=1)
     _, enc_feat = comp_unet(unet_input_cfa, return_encoder_feat=True)
-    teacher_output = cfa(app_feat_full, enc_feat)
+    fused_feat = cfa(student_feat, enc_feat)
 
-    teacher_avg_vec = teacher_output.mean(dim=(2,3)).squeeze().detach().cpu().numpy() - feature_vectors_mean
+    teacher_avg_vec = fused_feat.mean(dim=(2,3)).squeeze().detach().cpu().numpy() - feature_vectors_mean
     mahalanobis_distance = {}
     mahalanobis_distance["full"] = np.sqrt(
         max(
@@ -516,7 +630,7 @@ def predict_mahalanobis(image, seg, teacher, teacher_mean, teacher_std,
     )
 
     for k in feature_vectors_covinv_seg.keys():
-        teacher_avg_vec, area = get_mahalanobis_prediction(seg.unsqueeze(0), k, teacher_output)
+        teacher_avg_vec, area = get_mahalanobis_prediction(seg.unsqueeze(0), k, fused_feat)
         teacher_avg_vec = teacher_avg_vec - feature_vectors_mean_seg[k]
         mahalanobis_distance[k] = np.sqrt(
             max(
